@@ -23,6 +23,7 @@ import {
   getDefaultLlamaCpp,
   formatQueryForEmbedding,
   formatDocForEmbedding,
+  formatDocForEmbeddingContextual,
   withLLMSessionForLlm,
   type LLMSessionOptions,
   type RerankDocument,
@@ -34,7 +35,12 @@ import type {
   CollectionConfig,
   ContextMap,
 } from "./collections.js";
-import type { ChunkContextCache } from "./contextualize.js";
+import {
+  buildDocContext,
+  contextualizeChunk,
+  CONTEXTUALIZER_MODEL_ID,
+  type ChunkContextCache,
+} from "./contextualize.js";
 
 // =============================================================================
 // Configuration
@@ -735,6 +741,11 @@ function initializeDatabase(db: Database): void {
     db.exec(`ALTER TABLE store_collections ADD COLUMN embed_model TEXT`);
   }
 
+  // Migration: add contextualize flag (per-collection contextual-retrieval opt-in, life-58z.7)
+  if (!scInfo.some(col => col.name === 'contextualize')) {
+    db.exec(`ALTER TABLE store_collections ADD COLUMN contextualize INTEGER DEFAULT 0`);
+  }
+
   // Store config — key-value metadata (e.g. config_hash for sync optimization)
   db.exec(`
     CREATE TABLE IF NOT EXISTS store_config (
@@ -803,6 +814,7 @@ type StoreCollectionRow = {
   update_command: string | null;
   context: string | null;
   embed_model: string | null;
+  contextualize: number | null;
 };
 
 function rowToNamedCollection(row: StoreCollectionRow): NamedCollection {
@@ -815,6 +827,7 @@ function rowToNamedCollection(row: StoreCollectionRow): NamedCollection {
     ...(row.update_command ? { update: row.update_command } : {}),
     ...(row.context ? { context: JSON.parse(row.context) as ContextMap } : {}),
     ...(row.embed_model ? { embed_model: row.embed_model } : {}),
+    ...(row.contextualize === 1 ? { contextualize: true } : {}),
   };
 }
 
@@ -858,8 +871,8 @@ export function getStoreContexts(db: Database): Array<{ collection: string; path
 
 export function upsertStoreCollection(db: Database, name: string, collection: Omit<Collection, 'pattern'> & { pattern?: string }): void {
   db.prepare(`
-    INSERT INTO store_collections (name, path, pattern, ignore_patterns, include_by_default, update_command, context, embed_model)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO store_collections (name, path, pattern, ignore_patterns, include_by_default, update_command, context, embed_model, contextualize)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(name) DO UPDATE SET
       path = excluded.path,
       pattern = excluded.pattern,
@@ -867,7 +880,8 @@ export function upsertStoreCollection(db: Database, name: string, collection: Om
       include_by_default = excluded.include_by_default,
       update_command = excluded.update_command,
       context = excluded.context,
-      embed_model = excluded.embed_model
+      embed_model = excluded.embed_model,
+      contextualize = excluded.contextualize
   `).run(
     name,
     collection.path,
@@ -877,6 +891,7 @@ export function upsertStoreCollection(db: Database, name: string, collection: Om
     collection.update || null,
     collection.context ? JSON.stringify(collection.context) : null,
     collection.embed_model || null,
+    collection.contextualize === true ? 1 : 0,
   );
 }
 
@@ -888,6 +903,17 @@ export function upsertStoreCollection(db: Database, name: string, collection: Om
 export function resolveEmbedModelForCollection(db: Database, collectionName: string): string {
   const row = db.prepare(`SELECT embed_model FROM store_collections WHERE name = ?`).get(collectionName) as { embed_model: string | null } | null | undefined;
   return row?.embed_model || DEFAULT_EMBED_MODEL;
+}
+
+/**
+ * Whether contextual retrieval (life-58z.6/.7) is enabled for a collection.
+ * Opt-in, default false — a collection (or a synthetic/test collection not
+ * present in store_collections) with no explicit `contextualize: true` is
+ * embedded exactly as before this feature existed.
+ */
+export function isContextualizeEnabledForCollection(db: Database, collectionName: string): boolean {
+  const row = db.prepare(`SELECT contextualize FROM store_collections WHERE name = ?`).get(collectionName) as { contextualize: number | null } | null | undefined;
+  return row?.contextualize === 1;
 }
 
 export function deleteStoreCollection(db: Database, name: string): boolean {
@@ -1072,7 +1098,7 @@ export type Store = {
   getActiveDocumentPaths: (collectionName: string) => string[];
 
   // Vector/embedding operations
-  getHashesForEmbedding: (collectionName?: string) => { hash: string; body: string; path: string }[];
+  getHashesForEmbedding: (collectionName?: string) => { hash: string; body: string; path: string; collection: string }[];
   clearAllEmbeddings: () => void;
   insertEmbedding: (hash: string, seq: number, pos: number, embedding: Float32Array, model: string, embeddedAt: string) => void;
 };
@@ -1245,9 +1271,15 @@ export async function generateEmbeddings(
     return { docsProcessed: 0, chunksEmbedded: 0, errors: 0, durationMs: 0 };
   }
 
-  // Chunk all documents
-  type ChunkItem = { hash: string; title: string; text: string; seq: number; pos: number; tokens: number; bytes: number };
+  // Use store's LlamaCpp or global singleton — also used below for
+  // contextualization (life-58z.7), which happens before the embed session
+  // since chunk_context blurbs must exist before the embedding text is built.
+  const llm = getLlm(store);
+
+  // Chunk all documents (+ contextualize eligible ones, life-58z.7)
+  type ChunkItem = { hash: string; title: string; text: string; blurb?: string; seq: number; pos: number; tokens: number; bytes: number };
   const allChunks: ChunkItem[] = [];
+  const contextualizeCache: Map<string, boolean> = new Map(); // collection -> enabled, avoid re-querying per doc
 
   for (const item of hashesToEmbed) {
     const encoder = new TextEncoder();
@@ -1257,11 +1289,43 @@ export async function generateEmbeddings(
     const title = extractTitle(item.body, item.path);
     const chunks = await chunkDocumentByTokens(item.body);
 
+    let contextualizeEnabled = contextualizeCache.get(item.collection);
+    if (contextualizeEnabled === undefined) {
+      contextualizeEnabled = isContextualizeEnabledForCollection(db, item.collection);
+      contextualizeCache.set(item.collection, contextualizeEnabled);
+    }
+
+    let docContext: { text: string; truncated: boolean } | null = null;
+    let cachedContexts: Map<number, ChunkContextRow> | null = null;
+    if (contextualizeEnabled) {
+      docContext = buildDocContext(item.body);
+      cachedContexts = getChunkContextsForHash(db, item.hash, CONTEXTUALIZER_MODEL_ID);
+    }
+
     for (let seq = 0; seq < chunks.length; seq++) {
+      let blurb: string | undefined;
+      if (contextualizeEnabled && docContext) {
+        const cached = cachedContexts!.get(seq);
+        if (cached) {
+          blurb = cached.context || undefined;
+        } else {
+          const generated = await contextualizeChunk(llm, docContext.text, chunks[seq]!.text);
+          if (generated) {
+            setChunkContext(db, item.hash, seq, CONTEXTUALIZER_MODEL_ID, generated, docContext.truncated);
+            blurb = generated;
+          } else {
+            // Contextualization failed (model unavailable, empty response, etc.) —
+            // degrade gracefully: embed this chunk bare rather than block the run.
+            console.warn(`qmd: contextualization failed for ${item.path} chunk ${seq}, embedding bare`);
+          }
+        }
+      }
+
       allChunks.push({
         hash: item.hash,
         title,
         text: chunks[seq]!.text,
+        blurb,
         seq,
         pos: chunks[seq]!.pos,
         tokens: chunks[seq]!.tokens,
@@ -1279,15 +1343,21 @@ export async function generateEmbeddings(
   const totalDocs = hashesToEmbed.length;
   const startTime = Date.now();
 
-  // Use store's LlamaCpp or global singleton, wrapped in a session
-  const llm = getLlm(store);
   const sessionOptions: LLMSessionOptions = { maxDuration: 30 * 60 * 1000, name: 'generateEmbeddings' };
+
+  // Blurb present (contextualize-enabled collection, cache hit or fresh call) ->
+  // prepend it to the embedding text only. Bare chunk.text is unaffected —
+  // it's still what's stored/shown everywhere else (snippets, bestChunk).
+  const formatChunkForEmbedding = (chunk: ChunkItem): string =>
+    chunk.blurb
+      ? formatDocForEmbeddingContextual(chunk.text, chunk.blurb, chunk.title, model)
+      : formatDocForEmbedding(chunk.text, chunk.title, model);
 
   // Create a session manager for this llm instance
   const result = await withLLMSessionForLlm(llm, async (session) => {
     // Get embedding dimensions from first chunk
     const firstChunk = allChunks[0]!;
-    const firstText = formatDocForEmbedding(firstChunk.text, firstChunk.title);
+    const firstText = formatChunkForEmbedding(firstChunk);
     const firstResult = await session.embed(firstText);
     if (!firstResult) {
       throw new Error("Failed to get embedding dimensions from first chunk");
@@ -1300,7 +1370,7 @@ export async function generateEmbeddings(
     for (let batchStart = 0; batchStart < allChunks.length; batchStart += BATCH_SIZE) {
       const batchEnd = Math.min(batchStart + BATCH_SIZE, allChunks.length);
       const batch = allChunks.slice(batchStart, batchEnd);
-      const texts = batch.map(chunk => formatDocForEmbedding(chunk.text, chunk.title));
+      const texts = batch.map(chunk => formatChunkForEmbedding(chunk));
 
       try {
         const embeddings = await session.embedBatch(texts);
@@ -1319,7 +1389,7 @@ export async function generateEmbeddings(
         // Batch failed — try individual embeddings as fallback
         for (const chunk of batch) {
           try {
-            const text = formatDocForEmbedding(chunk.text, chunk.title);
+            const text = formatChunkForEmbedding(chunk);
             const result = await session.embed(text);
             if (result) {
               insertEmbedding(db, chunk.hash, chunk.seq, chunk.pos, new Float32Array(result.embedding), model, now);
@@ -2814,17 +2884,20 @@ async function getEmbedding(text: string, model: string, isQuery: boolean, sessi
  * Get all unique content hashes that need embeddings (from active documents).
  * Returns hash, document body, and a sample path for display purposes.
  */
-export function getHashesForEmbedding(db: Database, collectionName?: string): { hash: string; body: string; path: string }[] {
+export function getHashesForEmbedding(db: Database, collectionName?: string): { hash: string; body: string; path: string; collection: string }[] {
   const collectionFilter = collectionName ? `AND d.collection = ?` : ``;
   const params = collectionName ? [collectionName] : [];
+  // MIN(d.collection): same dedup convention as MIN(d.path) — a content hash
+  // shared across collections (rare) picks one deterministically for display
+  // and for the contextualize-eligibility check in generateEmbeddings().
   return db.prepare(`
-    SELECT d.hash, c.doc as body, MIN(d.path) as path
+    SELECT d.hash, c.doc as body, MIN(d.path) as path, MIN(d.collection) as collection
     FROM documents d
     JOIN content c ON d.hash = c.hash
     LEFT JOIN content_vectors v ON d.hash = v.hash AND v.seq = 0
     WHERE d.active = 1 AND v.hash IS NULL ${collectionFilter}
     GROUP BY d.hash
-  `).all(...params) as { hash: string; body: string; path: string }[];
+  `).all(...params) as { hash: string; body: string; path: string; collection: string }[];
 }
 
 /**

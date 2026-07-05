@@ -15,6 +15,7 @@ import { join } from "node:path";
 import YAML from "yaml";
 import * as llmModule from "../src/llm.js";
 import { disposeDefaultLlamaCpp } from "../src/llm.js";
+import { CONTEXTUALIZER_MODEL_ID } from "../src/contextualize.js";
 import {
   createStore,
   verifySqliteVecLoaded,
@@ -190,7 +191,7 @@ async function syncTestConfig(): Promise<void> {
 
 // Helper to create a test collection in YAML config
 async function createTestCollection(
-  options: { pwd?: string; glob?: string; name?: string; embedModel?: string } = {}
+  options: { pwd?: string; glob?: string; name?: string; embedModel?: string; contextualize?: boolean } = {}
 ): Promise<string> {
   const pwd = options.pwd || "/test/collection";
   const glob = options.glob || "**/*.md";
@@ -207,6 +208,7 @@ async function createTestCollection(
     path: pwd,
     pattern: glob,
     ...(options.embedModel ? { embed_model: options.embedModel } : {}),
+    ...(options.contextualize ? { contextualize: options.contextualize } : {}),
   };
 
   // Write back
@@ -2346,6 +2348,75 @@ describe.skipIf(!!process.env.CI)("generateEmbeddings per-collection model resol
     const vecResults = await store.searchVec("alpha unique marker", DEFAULT_EMBED_MODEL, 5, colA);
     expect(vecResults.some(r => r.displayPath.includes("doc-a"))).toBe(true);
 
+    await cleanupTestDb(store);
+  }, 60000);
+});
+
+// Contextual retrieval wired into the embedding pipeline (life-58z.7).
+// Real LLM calls (embed + the local generation model for contextualization) —
+// skipped in CI like the rest of the LLM integration suite.
+describe.skipIf(!!process.env.CI)("generateEmbeddings contextual retrieval (life-58z.7)", () => {
+  test("contextualize: true collection gets chunk_context rows and a contextualized embedding", async () => {
+    const store = await createTestStore();
+    const col = await createTestCollection({ pwd: "/test/ctx", glob: "**/*.md", name: "ctx", contextualize: true });
+
+    const body = "# Pediatric Follow-up\n\nWe discussed the referral. The referral was sent to the specialist last week.";
+    await insertTestDocument(store.db, col, { name: "doc", displayPath: "doc.md", body });
+
+    const spy = vi.spyOn(llmModule, "formatDocForEmbeddingContextual");
+
+    const result = await generateEmbeddings(store, { collection: col });
+    expect(result.chunksEmbedded).toBeGreaterThan(0);
+    expect(result.errors).toBe(0);
+
+    // A chunk_context row was created (real local LLM call, non-empty blurb)
+    const hash = store.db.prepare(`SELECT hash FROM documents WHERE path = 'doc.md'`).get() as { hash: string };
+    const cached = getChunkContext(store.db, hash.hash, 0, CONTEXTUALIZER_MODEL_ID);
+    expect(cached).not.toBeNull();
+    expect(cached!.context.length).toBeGreaterThan(0);
+
+    // The blurb was actually threaded into the embedding-text formatter, not just cached
+    expect(spy).toHaveBeenCalled();
+    const call = spy.mock.calls.find(args => args[1] === cached!.context);
+    expect(call).toBeDefined();
+
+    // Raw stored content is untouched — no blurb baked into what's shown to the user
+    const doc = store.findDocument("ctx/doc.md", { includeBody: true });
+    expect("error" in doc).toBe(false);
+    if (!("error" in doc)) {
+      expect(doc.body).toBe(body);
+      expect(doc.body).not.toContain(cached!.context);
+    }
+
+    spy.mockRestore();
+    await cleanupTestDb(store);
+  }, 60000);
+
+  test("collection without contextualize (default) creates no chunk_context rows — unchanged behavior", async () => {
+    const store = await createTestStore();
+    const col = await createTestCollection({ pwd: "/test/plain", glob: "**/*.md", name: "plain" }); // no contextualize flag
+
+    const body = "# Plain Note\n\nJust some ordinary narrative content, nothing special.";
+    await insertTestDocument(store.db, col, { name: "doc", displayPath: "doc.md", body });
+
+    const spy = vi.spyOn(llmModule, "formatDocForEmbeddingContextual");
+
+    const result = await generateEmbeddings(store, { collection: col });
+    expect(result.chunksEmbedded).toBeGreaterThan(0);
+
+    const hash = store.db.prepare(`SELECT hash FROM documents WHERE path = 'doc.md'`).get() as { hash: string };
+    expect(getChunkContext(store.db, hash.hash, 0, CONTEXTUALIZER_MODEL_ID)).toBeNull();
+
+    const contextRowCount = store.db.prepare(`SELECT COUNT(*) as c FROM chunk_context`).get() as { c: number };
+    expect(contextRowCount.c).toBe(0);
+
+    // formatDocForEmbeddingContextual is only ever called with a non-empty blurb from
+    // generateEmbeddings; with contextualize off, the chunk has no blurb, so
+    // formatChunkForEmbedding falls back to formatDocForEmbedding — the contextual
+    // formatter is never invoked at all for this collection.
+    expect(spy).not.toHaveBeenCalled();
+
+    spy.mockRestore();
     await cleanupTestDb(store);
   }, 60000);
 });

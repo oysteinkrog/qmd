@@ -37,9 +37,17 @@ export interface ChunkContextResult {
   truncated: boolean;
 }
 
-/** Anthropic's published contextual-retrieval prompt template, unchanged. */
+/**
+ * Anthropic's published contextual-retrieval prompt template, prefixed with
+ * `/no_think` — qmd's generation model (a Qwen3 finetune, see
+ * DEFAULT_GENERATE_MODEL in src/llm.ts) defaults to extended "thinking mode"
+ * for anything outside its query-expansion training distribution, and a
+ * 100-150 token budget is nowhere near enough to get through a thinking
+ * preamble before the actual blurb — without this prefix, generate() reliably
+ * returns empty text. Same fix expandQuery() already applies (src/llm.ts:1015).
+ */
 function buildContextualizePrompt(docContext: string, chunkText: string): string {
-  return `<document>
+  return `/no_think <document>
 ${docContext}
 </document>
 Here is the chunk we want to situate within the whole document
@@ -113,7 +121,7 @@ export async function contextualizeChunk(
 ): Promise<string> {
   const prompt = buildContextualizePrompt(docContext, chunkText);
   try {
-    const result = await llm.generate(prompt, { maxTokens: 100, temperature: 0.3 });
+    const result = await llm.generate(prompt, { maxTokens: 150, temperature: 0.3 });
     return (result?.text ?? "").trim();
   } catch {
     return "";

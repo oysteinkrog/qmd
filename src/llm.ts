@@ -57,6 +57,23 @@ export function formatDocForEmbedding(text: string, title?: string, modelUri?: s
   return `title: ${title || "none"} | text: ${text}`;
 }
 
+/**
+ * Format a document chunk for embedding, with a situating context blurb
+ * prepended (contextual retrieval, life-58z.7). Index-input only — the raw
+ * `text` shown to the user elsewhere (snippets, bestChunk) is never touched.
+ * Falls back to formatDocForEmbedding() when no blurb is available (empty
+ * string), so a contextualization miss/failure never changes embedding text.
+ */
+export function formatDocForEmbeddingContextual(text: string, blurb: string, title?: string, modelUri?: string): string {
+  if (!blurb) return formatDocForEmbedding(text, title, modelUri);
+
+  const uri = modelUri ?? process.env.QMD_EMBED_MODEL ?? DEFAULT_EMBED_MODEL;
+  if (isQwen3EmbeddingModel(uri)) {
+    return title ? `${title}\n${blurb}\n${text}` : `${blurb}\n${text}`;
+  }
+  return `title: ${title || "none"} | context: ${blurb} | text: ${text}`;
+}
+
 // =============================================================================
 // Types
 // =============================================================================
