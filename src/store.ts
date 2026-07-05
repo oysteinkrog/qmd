@@ -3548,6 +3548,31 @@ export const INTENT_WEIGHT_SNIPPET = 0.3;
 /** Weight for intent terms relative to query terms (1.0) in chunk selection */
 export const INTENT_WEIGHT_CHUNK = 0.5;
 
+/**
+ * Pick the chunk with the most keyword overlap against query/intent terms
+ * (fallback: first chunk). Shared by hybridQuery()'s display-chunk selection
+ * (Step 5, sync chunkDocument()) and its QMD_RERANK_USE_CONTEXT rerank-input
+ * selection (Step 6, async chunkDocumentByTokens() — see life-58z.8) so both
+ * paths score chunks identically regardless of which chunker produced them.
+ */
+function pickBestChunkIndex(
+  chunks: { text: string }[],
+  queryTerms: string[],
+  intentTerms: string[]
+): number {
+  let bestIdx = 0;
+  let bestScore = -1;
+  for (let i = 0; i < chunks.length; i++) {
+    const chunkLower = chunks[i]!.text.toLowerCase();
+    let score = queryTerms.reduce((acc, term) => acc + (chunkLower.includes(term) ? 1 : 0), 0);
+    for (const term of intentTerms) {
+      if (chunkLower.includes(term)) score += INTENT_WEIGHT_CHUNK;
+    }
+    if (score > bestScore) { bestScore = score; bestIdx = i; }
+  }
+  return bestIdx;
+}
+
 // Common stop words filtered from intent strings before tokenization.
 // Seeded from finetune/reward.py KEY_TERM_STOPWORDS, extended with common
 // 2-3 char function words so the length threshold can drop to >1 and let
@@ -3871,19 +3896,7 @@ export async function hybridQuery(
     const chunks = chunkDocument(cand.body);
     if (chunks.length === 0) continue;
 
-    // Pick chunk with most keyword overlap (fallback: first chunk)
-    // Intent terms contribute at INTENT_WEIGHT_CHUNK (0.5) relative to query terms (1.0)
-    let bestIdx = 0;
-    let bestScore = -1;
-    for (let i = 0; i < chunks.length; i++) {
-      const chunkLower = chunks[i]!.text.toLowerCase();
-      let score = queryTerms.reduce((acc, term) => acc + (chunkLower.includes(term) ? 1 : 0), 0);
-      for (const term of intentTerms) {
-        if (chunkLower.includes(term)) score += INTENT_WEIGHT_CHUNK;
-      }
-      if (score > bestScore) { bestScore = score; bestIdx = i; }
-    }
-
+    const bestIdx = pickBestChunkIndex(chunks, queryTerms, intentTerms);
     docChunkMap.set(cand.file, { chunks, bestIdx });
   }
 
@@ -3938,12 +3951,47 @@ export async function hybridQuery(
   }
 
   // Step 6: Rerank chunks (NOT full bodies)
+  //
+  // Contextual retrieval, rerank side (life-58z.8, feature-flagged via
+  // QMD_RERANK_USE_CONTEXT): the reranker is qmd's strongest quality lever and
+  // the stage most exposed to bare, decontextualized text. When enabled and
+  // the candidate's collection has contextualize:true, re-derive the best
+  // chunk using chunkDocumentByTokens() — the SAME chunker generateEmbeddings()
+  // used — so its seq lines up with the cached chunk_context row (the sync
+  // chunkDocument() used for display above does NOT produce matching seqs; a
+  // stale/off-by-one lookup would silently attach the wrong blurb, so seq
+  // alignment here is load-bearing, not cosmetic). Any miss (flag off,
+  // collection not contextualized, no cached blurb yet) falls back to today's
+  // bare chunk text — a query must never block on this.
+  const rerankUseContext = process.env.QMD_RERANK_USE_CONTEXT === "1" || process.env.QMD_RERANK_USE_CONTEXT === "true";
   const chunksToRerank: { file: string; text: string }[] = [];
   for (const cand of candidates) {
     const chunkInfo = docChunkMap.get(cand.file);
-    if (chunkInfo) {
-      chunksToRerank.push({ file: cand.file, text: chunkInfo.chunks[chunkInfo.bestIdx]!.text });
+    if (!chunkInfo) continue;
+
+    let text = chunkInfo.chunks[chunkInfo.bestIdx]!.text; // default: today's bare, sync-chunked text
+
+    if (rerankUseContext) {
+      const parsed = parseVirtualPath(cand.file);
+      if (parsed && isContextualizeEnabledForCollection(store.db, parsed.collectionName)) {
+        const docRow = store.db.prepare(`
+          SELECT hash FROM documents WHERE collection = ? AND path = ? AND active = 1
+        `).get(parsed.collectionName, parsed.path) as { hash: string } | undefined;
+
+        if (docRow) {
+          const tokenChunks = await chunkDocumentByTokens(cand.body);
+          if (tokenChunks.length > 0) {
+            const tokenBestIdx = pickBestChunkIndex(tokenChunks, queryTerms, intentTerms);
+            const cached = getChunkContext(store.db, docRow.hash, tokenBestIdx, CONTEXTUALIZER_MODEL_ID);
+            if (cached?.context) {
+              text = `${cached.context}\n${tokenChunks[tokenBestIdx]!.text}`;
+            }
+          }
+        }
+      }
     }
+
+    chunksToRerank.push({ file: cand.file, text });
   }
 
   hooks?.onRerankStart?.(chunksToRerank.length);

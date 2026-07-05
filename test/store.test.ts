@@ -56,6 +56,7 @@ import {
   setChunkContext,
   getChunkContextsForHash,
   createChunkContextCache,
+  hybridQuery,
   type Store,
   type DocumentResult,
   type SearchResult,
@@ -2419,6 +2420,59 @@ describe.skipIf(!!process.env.CI)("generateEmbeddings contextual retrieval (life
     spy.mockRestore();
     await cleanupTestDb(store);
   }, 60000);
+});
+
+// Contextual retrieval wired into query-time reranking (life-58z.8). Real LLM
+// calls throughout hybridQuery (embed, expandQuery, rerank) — skipped in CI.
+describe.skipIf(!!process.env.CI)("hybridQuery contextual rerank input (life-58z.8)", () => {
+  async function setupContextualizedDoc(name: string): Promise<{ store: Store; col: string; hash: string; blurb: string }> {
+    const store = await createTestStore();
+    const col = await createTestCollection({ pwd: `/test/${name}`, glob: "**/*.md", name, contextualize: true });
+
+    const body = "# Pediatric Follow-up\n\nWe discussed the referral. The referral was sent to the specialist last week for a cardiology consult.";
+    await insertTestDocument(store.db, col, { name: "doc", displayPath: "doc.md", title: "Pediatric Follow-up", body });
+    await generateEmbeddings(store, { collection: col });
+
+    const hashRow = store.db.prepare(`SELECT hash FROM documents WHERE path = 'doc.md'`).get() as { hash: string };
+    const cached = getChunkContext(store.db, hashRow.hash, 0, CONTEXTUALIZER_MODEL_ID);
+    expect(cached).not.toBeNull();
+
+    return { store, col, hash: hashRow.hash, blurb: cached!.context };
+  }
+
+  test("QMD_RERANK_USE_CONTEXT=1 prepends the cached blurb to the reranker's input text", async () => {
+    const { store, col, blurb } = await setupContextualizedDoc("rerankctx-on");
+    const rerankSpy = vi.spyOn(store, "rerank");
+
+    process.env.QMD_RERANK_USE_CONTEXT = "1";
+    try {
+      await hybridQuery(store, "referral cardiology consult", { collection: col, limit: 5 });
+    } finally {
+      delete process.env.QMD_RERANK_USE_CONTEXT;
+    }
+
+    expect(rerankSpy).toHaveBeenCalled();
+    const documents = rerankSpy.mock.calls[0]![1] as { file: string; text: string }[];
+    expect(documents.some(d => d.text.includes(blurb))).toBe(true);
+
+    rerankSpy.mockRestore();
+    await cleanupTestDb(store);
+  }, 120000);
+
+  test("QMD_RERANK_USE_CONTEXT unset (default) sends bare chunk text — unchanged behavior", async () => {
+    const { store, col, blurb } = await setupContextualizedDoc("rerankctx-off");
+    const rerankSpy = vi.spyOn(store, "rerank");
+
+    delete process.env.QMD_RERANK_USE_CONTEXT; // explicit: default is off
+    await hybridQuery(store, "referral cardiology consult", { collection: col, limit: 5 });
+
+    expect(rerankSpy).toHaveBeenCalled();
+    const documents = rerankSpy.mock.calls[0]![1] as { file: string; text: string }[];
+    expect(documents.some(d => d.text.includes(blurb))).toBe(false);
+
+    rerankSpy.mockRestore();
+    await cleanupTestDb(store);
+  }, 120000);
 });
 
 // =============================================================================
