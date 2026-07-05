@@ -712,6 +712,12 @@ function initializeDatabase(db: Database): void {
     )
   `);
 
+  // Migration: add embed_model column (per-collection embedding model override, life-58z.5)
+  const scInfo = db.prepare(`PRAGMA table_info(store_collections)`).all() as { name: string }[];
+  if (!scInfo.some(col => col.name === 'embed_model')) {
+    db.exec(`ALTER TABLE store_collections ADD COLUMN embed_model TEXT`);
+  }
+
   // Store config — key-value metadata (e.g. config_hash for sync optimization)
   db.exec(`
     CREATE TABLE IF NOT EXISTS store_config (
@@ -779,6 +785,7 @@ type StoreCollectionRow = {
   include_by_default: number;
   update_command: string | null;
   context: string | null;
+  embed_model: string | null;
 };
 
 function rowToNamedCollection(row: StoreCollectionRow): NamedCollection {
@@ -790,6 +797,7 @@ function rowToNamedCollection(row: StoreCollectionRow): NamedCollection {
     ...(row.include_by_default === 0 ? { includeByDefault: false } : {}),
     ...(row.update_command ? { update: row.update_command } : {}),
     ...(row.context ? { context: JSON.parse(row.context) as ContextMap } : {}),
+    ...(row.embed_model ? { embed_model: row.embed_model } : {}),
   };
 }
 
@@ -833,15 +841,16 @@ export function getStoreContexts(db: Database): Array<{ collection: string; path
 
 export function upsertStoreCollection(db: Database, name: string, collection: Omit<Collection, 'pattern'> & { pattern?: string }): void {
   db.prepare(`
-    INSERT INTO store_collections (name, path, pattern, ignore_patterns, include_by_default, update_command, context)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO store_collections (name, path, pattern, ignore_patterns, include_by_default, update_command, context, embed_model)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(name) DO UPDATE SET
       path = excluded.path,
       pattern = excluded.pattern,
       ignore_patterns = excluded.ignore_patterns,
       include_by_default = excluded.include_by_default,
       update_command = excluded.update_command,
-      context = excluded.context
+      context = excluded.context,
+      embed_model = excluded.embed_model
   `).run(
     name,
     collection.path,
@@ -850,7 +859,18 @@ export function upsertStoreCollection(db: Database, name: string, collection: Om
     collection.includeByDefault === false ? 0 : 1,
     collection.update || null,
     collection.context ? JSON.stringify(collection.context) : null,
+    collection.embed_model || null,
   );
+}
+
+/**
+ * Resolve the embedding model for a collection.
+ * Falls back to DEFAULT_EMBED_MODEL if the collection has no override,
+ * or doesn't exist in store_collections (e.g. embedding a synthetic/test collection).
+ */
+export function resolveEmbedModelForCollection(db: Database, collectionName: string): string {
+  const row = db.prepare(`SELECT embed_model FROM store_collections WHERE name = ?`).get(collectionName) as { embed_model: string | null } | null | undefined;
+  return row?.embed_model || DEFAULT_EMBED_MODEL;
 }
 
 export function deleteStoreCollection(db: Database, name: string): boolean {
@@ -1035,7 +1055,7 @@ export type Store = {
   getActiveDocumentPaths: (collectionName: string) => string[];
 
   // Vector/embedding operations
-  getHashesForEmbedding: () => { hash: string; body: string; path: string }[];
+  getHashesForEmbedding: (collectionName?: string) => { hash: string; body: string; path: string }[];
   clearAllEmbeddings: () => void;
   insertEmbedding: (hash: string, seq: number, pos: number, embedding: Float32Array, model: string, embeddedAt: string) => void;
 };
@@ -1189,18 +1209,20 @@ export async function generateEmbeddings(
   options?: {
     force?: boolean;
     model?: string;
+    collection?: string;   // scope to one collection; resolves its embed_model when `model` isn't given
     onProgress?: (info: EmbedProgress) => void;
   }
 ): Promise<EmbedResult> {
   const db = store.db;
-  const model = options?.model ?? DEFAULT_EMBED_MODEL;
+  const model = options?.model
+    ?? (options?.collection ? resolveEmbedModelForCollection(db, options.collection) : DEFAULT_EMBED_MODEL);
   const now = new Date().toISOString();
 
   if (options?.force) {
     clearAllEmbeddings(db);
   }
 
-  const hashesToEmbed = getHashesForEmbedding(db);
+  const hashesToEmbed = getHashesForEmbedding(db, options?.collection);
 
   if (hashesToEmbed.length === 0) {
     return { docsProcessed: 0, chunksEmbedded: 0, errors: 0, durationMs: 0 };
@@ -1387,7 +1409,7 @@ export function createStore(dbPath?: string): Store {
     getActiveDocumentPaths: (collectionName: string) => getActiveDocumentPaths(db, collectionName),
 
     // Vector/embedding operations
-    getHashesForEmbedding: () => getHashesForEmbedding(db),
+    getHashesForEmbedding: (collectionName?: string) => getHashesForEmbedding(db, collectionName),
     clearAllEmbeddings: () => clearAllEmbeddings(db),
     insertEmbedding: (hash: string, seq: number, pos: number, embedding: Float32Array, model: string, embeddedAt: string) => insertEmbedding(db, hash, seq, pos, embedding, model, embeddedAt),
   };
@@ -2775,15 +2797,17 @@ async function getEmbedding(text: string, model: string, isQuery: boolean, sessi
  * Get all unique content hashes that need embeddings (from active documents).
  * Returns hash, document body, and a sample path for display purposes.
  */
-export function getHashesForEmbedding(db: Database): { hash: string; body: string; path: string }[] {
+export function getHashesForEmbedding(db: Database, collectionName?: string): { hash: string; body: string; path: string }[] {
+  const collectionFilter = collectionName ? `AND d.collection = ?` : ``;
+  const params = collectionName ? [collectionName] : [];
   return db.prepare(`
     SELECT d.hash, c.doc as body, MIN(d.path) as path
     FROM documents d
     JOIN content c ON d.hash = c.hash
     LEFT JOIN content_vectors v ON d.hash = v.hash AND v.seq = 0
-    WHERE d.active = 1 AND v.hash IS NULL
+    WHERE d.active = 1 AND v.hash IS NULL ${collectionFilter}
     GROUP BY d.hash
-  `).all() as { hash: string; body: string; path: string }[];
+  `).all(...params) as { hash: string; body: string; path: string }[];
 }
 
 /**
@@ -3577,6 +3601,7 @@ export async function hybridQuery(
   const intent = options?.intent;
   const skipRerank = options?.skipRerank ?? false;
   const hooks = options?.hooks;
+  const embedModel = collection ? resolveEmbedModelForCollection(store.db, collection) : DEFAULT_EMBED_MODEL;
 
   const rankedLists: RankedResult[][] = [];
   const rankedListMeta: RankedListMeta[] = [];
@@ -3664,7 +3689,7 @@ export async function hybridQuery(
       if (!embedding) continue;
 
       const vecResults = await store.searchVec(
-        vecQueries[i]!.text, DEFAULT_EMBED_MODEL, 20, collection,
+        vecQueries[i]!.text, embedModel, 20, collection,
         undefined, embedding
       );
       if (vecResults.length > 0) {
@@ -3880,6 +3905,7 @@ export async function vectorSearchQuery(
   const minScore = options?.minScore ?? 0.3;
   const collection = options?.collection;
   const intent = options?.intent;
+  const embedModel = collection ? resolveEmbedModelForCollection(store.db, collection) : DEFAULT_EMBED_MODEL;
 
   const hasVectors = !!store.db.prepare(
     `SELECT name FROM sqlite_master WHERE type='table' AND name='vectors_vec'`
@@ -3896,7 +3922,7 @@ export async function vectorSearchQuery(
   const queryTexts = [query, ...vecExpanded.map(q => q.query)];
   const allResults = new Map<string, VectorSearchResult>();
   for (const q of queryTexts) {
-    const vecResults = await store.searchVec(q, DEFAULT_EMBED_MODEL, limit, collection);
+    const vecResults = await store.searchVec(q, embedModel, limit, collection);
     for (const r of vecResults) {
       const existing = allResults.get(r.filepath);
       if (!existing || r.score > existing.score) {

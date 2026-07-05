@@ -47,6 +47,10 @@ import {
   syncConfigToDb,
   STRONG_SIGNAL_MIN_SCORE,
   STRONG_SIGNAL_MIN_GAP,
+  DEFAULT_EMBED_MODEL,
+  generateEmbeddings,
+  resolveEmbedModelForCollection,
+  upsertStoreCollection,
   type Store,
   type DocumentResult,
   type SearchResult,
@@ -182,7 +186,7 @@ async function syncTestConfig(): Promise<void> {
 
 // Helper to create a test collection in YAML config
 async function createTestCollection(
-  options: { pwd?: string; glob?: string; name?: string } = {}
+  options: { pwd?: string; glob?: string; name?: string; embedModel?: string } = {}
 ): Promise<string> {
   const pwd = options.pwd || "/test/collection";
   const glob = options.glob || "**/*.md";
@@ -198,6 +202,7 @@ async function createTestCollection(
   config.collections[name] = {
     path: pwd,
     pattern: glob,
+    ...(options.embedModel ? { embed_model: options.embedModel } : {}),
   };
 
   // Write back
@@ -2163,6 +2168,110 @@ describe("Vector Table", () => {
 
     await cleanupTestDb(store);
   });
+});
+
+// =============================================================================
+// Per-Collection Embed Model (life-58z.5)
+// =============================================================================
+
+describe("resolveEmbedModelForCollection", () => {
+  test("returns the collection's embed_model override when set", async () => {
+    const store = await createTestStore();
+    const colA = await createTestCollection({ pwd: "/test/colA", glob: "**/*.md", name: "colA", embedModel: "custom-embed-model" });
+
+    expect(resolveEmbedModelForCollection(store.db, colA)).toBe("custom-embed-model");
+
+    await cleanupTestDb(store);
+  });
+
+  test("falls back to DEFAULT_EMBED_MODEL when no override is set", async () => {
+    const store = await createTestStore();
+    const colB = await createTestCollection({ pwd: "/test/colB", glob: "**/*.md", name: "colB" });
+
+    expect(resolveEmbedModelForCollection(store.db, colB)).toBe(DEFAULT_EMBED_MODEL);
+
+    await cleanupTestDb(store);
+  });
+
+  test("falls back to DEFAULT_EMBED_MODEL for an unknown collection", async () => {
+    const store = await createTestStore();
+
+    expect(resolveEmbedModelForCollection(store.db, "does-not-exist")).toBe(DEFAULT_EMBED_MODEL);
+
+    await cleanupTestDb(store);
+  });
+
+  test("upsertStoreCollection round-trips embed_model through store_collections", async () => {
+    const store = await createTestStore();
+    upsertStoreCollection(store.db, "manual", { path: "/test/manual", pattern: "**/*.md", embed_model: "qwen3-embedding-8b" });
+
+    expect(resolveEmbedModelForCollection(store.db, "manual")).toBe("qwen3-embedding-8b");
+
+    // Update without embed_model should clear the override (matches upsert semantics for other optional fields)
+    upsertStoreCollection(store.db, "manual", { path: "/test/manual", pattern: "**/*.md" });
+    expect(resolveEmbedModelForCollection(store.db, "manual")).toBe(DEFAULT_EMBED_MODEL);
+
+    await cleanupTestDb(store);
+  });
+});
+
+describe("getHashesForEmbedding collection filter", () => {
+  test("scopes pending hashes to the given collection", async () => {
+    const store = await createTestStore();
+    const colA = await createTestCollection({ pwd: "/test/colA", glob: "**/*.md", name: "colA" });
+    const colB = await createTestCollection({ pwd: "/test/colB", glob: "**/*.md", name: "colB" });
+
+    await insertTestDocument(store.db, colA, { name: "doc-a", displayPath: "doc-a.md", body: "# A\n\ncontent a" });
+    await insertTestDocument(store.db, colB, { name: "doc-b", displayPath: "doc-b.md", body: "# B\n\ncontent b" });
+
+    const allPending = store.getHashesForEmbedding();
+    expect(allPending.length).toBe(2);
+
+    const pendingA = store.getHashesForEmbedding(colA);
+    expect(pendingA.length).toBe(1);
+    expect(pendingA[0]!.path).toBe("doc-a.md");
+
+    const pendingB = store.getHashesForEmbedding(colB);
+    expect(pendingB.length).toBe(1);
+    expect(pendingB[0]!.path).toBe("doc-b.md");
+
+    await cleanupTestDb(store);
+  });
+});
+
+// Real embedding calls — requires the embeddinggemma GGUF (cached under ~/.cache/qmd/models
+// after the first `qmd embed`/`qmd status` run). Skipped in CI like the rest of the LLM
+// integration suite (see llm.test.ts's `describe.skipIf(!!process.env.CI)`).
+describe.skipIf(!!process.env.CI)("generateEmbeddings per-collection model resolution", () => {
+  test("resolves each collection's embed_model and records it on content_vectors", async () => {
+    const store = await createTestStore();
+    const colA = await createTestCollection({ pwd: "/test/colA", glob: "**/*.md", name: "colA", embedModel: DEFAULT_EMBED_MODEL });
+    const colB = await createTestCollection({ pwd: "/test/colB", glob: "**/*.md", name: "colB" }); // no override -> default
+
+    await insertTestDocument(store.db, colA, { name: "doc-a", displayPath: "doc-a.md", body: "# Doc A\n\nAlpha content unique-alpha-marker." });
+    await insertTestDocument(store.db, colB, { name: "doc-b", displayPath: "doc-b.md", body: "# Doc B\n\nBeta content unique-beta-marker." });
+
+    const resultA = await generateEmbeddings(store, { collection: colA });
+    expect(resultA.chunksEmbedded).toBeGreaterThan(0);
+
+    const resultB = await generateEmbeddings(store, { collection: colB });
+    expect(resultB.chunksEmbedded).toBeGreaterThan(0);
+
+    const rows = store.db.prepare(`
+      SELECT d.collection, cv.model FROM content_vectors cv
+      JOIN documents d ON d.hash = cv.hash
+    `).all() as { collection: string; model: string }[];
+
+    expect(rows.length).toBeGreaterThan(0);
+    for (const row of rows) {
+      expect(row.model).toBe(DEFAULT_EMBED_MODEL);
+    }
+
+    const vecResults = await store.searchVec("alpha unique marker", DEFAULT_EMBED_MODEL, 5, colA);
+    expect(vecResults.some(r => r.displayPath.includes("doc-a"))).toBe(true);
+
+    await cleanupTestDb(store);
+  }, 60000);
 });
 
 // =============================================================================
