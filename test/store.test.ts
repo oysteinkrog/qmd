@@ -51,6 +51,10 @@ import {
   generateEmbeddings,
   resolveEmbedModelForCollection,
   upsertStoreCollection,
+  getChunkContext,
+  setChunkContext,
+  getChunkContextsForHash,
+  createChunkContextCache,
   type Store,
   type DocumentResult,
   type SearchResult,
@@ -2234,6 +2238,78 @@ describe("getHashesForEmbedding collection filter", () => {
     const pendingB = store.getHashesForEmbedding(colB);
     expect(pendingB.length).toBe(1);
     expect(pendingB[0]!.path).toBe("doc-b.md");
+
+    await cleanupTestDb(store);
+  });
+});
+
+// =============================================================================
+// Chunk Context Cache (life-58z.6)
+// =============================================================================
+
+describe("chunk_context cache", () => {
+  test("getChunkContext returns null on miss, the row on hit", async () => {
+    const store = await createTestStore();
+
+    expect(store.db.prepare(`SELECT 1`).get()).toBeTruthy(); // sanity: db is open
+    expect(getChunkContext(store.db, "hash-1", 0, "model-a")).toBeNull();
+
+    setChunkContext(store.db, "hash-1", 0, "model-a", "Situates chunk 0.", false);
+    const row = getChunkContext(store.db, "hash-1", 0, "model-a");
+    expect(row).toEqual({ context: "Situates chunk 0.", truncated: false });
+
+    await cleanupTestDb(store);
+  });
+
+  test("setChunkContext upserts on (hash, seq, model) conflict", async () => {
+    const store = await createTestStore();
+
+    setChunkContext(store.db, "hash-2", 0, "model-a", "First blurb.", false);
+    setChunkContext(store.db, "hash-2", 0, "model-a", "Updated blurb.", true);
+
+    const row = getChunkContext(store.db, "hash-2", 0, "model-a");
+    expect(row).toEqual({ context: "Updated blurb.", truncated: true });
+
+    const count = store.db.prepare(`SELECT COUNT(*) as c FROM chunk_context WHERE hash = ? AND seq = ?`).get("hash-2", 0) as { c: number };
+    expect(count.c).toBe(1); // no duplicate row
+
+    await cleanupTestDb(store);
+  });
+
+  test("different model namespaces for the same (hash, seq) are separate rows", async () => {
+    const store = await createTestStore();
+
+    setChunkContext(store.db, "hash-3", 0, "model-a", "Blurb A.", false);
+    setChunkContext(store.db, "hash-3", 0, "model-b", "Blurb B.", false);
+
+    expect(getChunkContext(store.db, "hash-3", 0, "model-a")?.context).toBe("Blurb A.");
+    expect(getChunkContext(store.db, "hash-3", 0, "model-b")?.context).toBe("Blurb B.");
+
+    await cleanupTestDb(store);
+  });
+
+  test("getChunkContextsForHash batches lookup across all seq for a document", async () => {
+    const store = await createTestStore();
+
+    setChunkContext(store.db, "hash-4", 0, "model-a", "Chunk 0 blurb.", false);
+    setChunkContext(store.db, "hash-4", 1, "model-a", "Chunk 1 blurb.", false);
+    setChunkContext(store.db, "hash-4", 2, "model-a", "Chunk 2 blurb.", true);
+
+    const map = getChunkContextsForHash(store.db, "hash-4", "model-a");
+    expect(map.size).toBe(3);
+    expect(map.get(0)).toEqual({ context: "Chunk 0 blurb.", truncated: false });
+    expect(map.get(2)).toEqual({ context: "Chunk 2 blurb.", truncated: true });
+
+    await cleanupTestDb(store);
+  });
+
+  test("createChunkContextCache adapts the DB to contextualize.ts's ChunkContextCache interface", async () => {
+    const store = await createTestStore();
+    const cache = createChunkContextCache(store.db);
+
+    expect(cache.get("hash-5", 0, "model-a")).toBeNull();
+    cache.set("hash-5", 0, "model-a", "Adapted blurb.", false);
+    expect(cache.get("hash-5", 0, "model-a")).toEqual({ context: "Adapted blurb.", truncated: false });
 
     await cleanupTestDb(store);
   });

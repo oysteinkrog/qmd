@@ -34,6 +34,7 @@ import type {
   CollectionConfig,
   ContextMap,
 } from "./collections.js";
+import type { ChunkContextCache } from "./contextualize.js";
 
 // =============================================================================
 // Configuration
@@ -696,6 +697,22 @@ function initializeDatabase(db: Database): void {
       model TEXT NOT NULL,
       embedded_at TEXT NOT NULL,
       PRIMARY KEY (hash, seq)
+    )
+  `);
+
+  // Cached per-chunk contextualization blurbs (life-58z.6, contextual retrieval).
+  // Same content-addressable idiom as content_vectors: (hash, seq) lines up
+  // with content_vectors by construction because both are derived from the
+  // identical chunkDocumentByTokens() call — no FK, see plan-3 Section 2.1.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS chunk_context (
+      hash TEXT NOT NULL,
+      seq INTEGER NOT NULL,
+      model TEXT NOT NULL,
+      context TEXT NOT NULL,
+      truncated INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (hash, seq, model)
     )
   `);
 
@@ -2838,6 +2855,62 @@ export function insertEmbedding(
 
   insertVecStmt.run(hashSeq, embedding);
   insertContentVectorStmt.run(hash, seq, pos, model, embeddedAt);
+}
+
+// =============================================================================
+// Chunk context cache (life-58z.6, contextual retrieval)
+// =============================================================================
+
+export type ChunkContextRow = { context: string; truncated: boolean };
+
+/** Look up a single cached chunk-context blurb. */
+export function getChunkContext(db: Database, hash: string, seq: number, model: string): ChunkContextRow | null {
+  const row = db.prepare(`
+    SELECT context, truncated FROM chunk_context WHERE hash = ? AND seq = ? AND model = ?
+  `).get(hash, seq, model) as { context: string; truncated: number } | null | undefined;
+  if (row == null) return null;
+  return { context: row.context, truncated: row.truncated === 1 };
+}
+
+/** Batch lookup of all cached chunk contexts for a document hash — avoids
+ *  one query per chunk when embedding a multi-chunk document (see 2.4). */
+export function getChunkContextsForHash(db: Database, hash: string, model: string): Map<number, ChunkContextRow> {
+  const rows = db.prepare(`
+    SELECT seq, context, truncated FROM chunk_context WHERE hash = ? AND model = ?
+  `).all(hash, model) as { seq: number; context: string; truncated: number }[];
+  const map = new Map<number, ChunkContextRow>();
+  for (const row of rows) {
+    map.set(row.seq, { context: row.context, truncated: row.truncated === 1 });
+  }
+  return map;
+}
+
+/** Insert/update a cached chunk-context blurb, keyed by (hash, seq, model). */
+export function setChunkContext(
+  db: Database,
+  hash: string,
+  seq: number,
+  model: string,
+  context: string,
+  truncated: boolean,
+  createdAt: string = new Date().toISOString()
+): void {
+  db.prepare(`
+    INSERT INTO chunk_context (hash, seq, model, context, truncated, created_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(hash, seq, model) DO UPDATE SET
+      context = excluded.context,
+      truncated = excluded.truncated,
+      created_at = excluded.created_at
+  `).run(hash, seq, model, context, truncated ? 1 : 0, createdAt);
+}
+
+/** ChunkContextCache adapter (src/contextualize.ts) backed by the DB above. */
+export function createChunkContextCache(db: Database): ChunkContextCache {
+  return {
+    get: (hash, seq, model) => getChunkContext(db, hash, seq, model),
+    set: (hash, seq, model, context, truncated) => setChunkContext(db, hash, seq, model, context, truncated),
+  };
 }
 
 // =============================================================================
